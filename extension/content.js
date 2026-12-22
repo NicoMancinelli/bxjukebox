@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Boxden Modern Jukebox & Media Player
 // @namespace    https://github.com/neek/bxjukebox
-// @version      2.0.0
+// @version      2.1.0
 // @description  Zero-server media player for Boxden: section playlists, Hot 🔥 props filter, shuffle, autoplay queue, search, BX Reactions drawer, audio-only Jukebox mode, and Picture-in-Picture.
 // @author       Nico
 // @match        https://boxden.com/forumdisplay.php*
@@ -28,13 +28,17 @@
     const HIST_KEY = 'bxJukeboxHistory';
 
     function loadStore(key) {
-        try { return JSON.parse(localStorage.getItem(key)) || []; } catch (e) { return []; }
+        try {
+            const value = JSON.parse(localStorage.getItem(key));
+            return Array.isArray(value) ? value : [];
+        } catch (e) { return []; }
     }
     function saveStore(key, list) {
         try { localStorage.setItem(key, JSON.stringify(list)); } catch (e) { /* private mode */ }
     }
     let favs = loadStore(FAVS_KEY);        // [{ title, url, props }]
     let history = loadStore(HIST_KEY);     // [{ title, url, props, ts }] newest first
+    if (history.length > HISTORY_LIMIT) history.length = HISTORY_LIMIT;
 
     const settings = Object.assign(
         { autoplay: true, shuffle: false, hotThreshold: 15 },
@@ -425,6 +429,7 @@
     let searchQuery = '';
     let nextPageUrl = null;   // pagination cursor for "Load more"
     let loadToken = 0;        // invalidates stale async loads
+    let pipWindow = null;     // Document PiP window while popped out
 
     // ------------------------------------------------------------------
     // Fetch layer — works as a userscript (GM_xmlhttpRequest) or as a
@@ -504,6 +509,10 @@
                 if (/^\d+$/.test(id)) return `https://player.vimeo.com/video/${id}?autoplay=1`;
             }
             if (host === 'player.vimeo.com') return raw;
+            // SoundCloud track/set pages → widget player
+            if (host === 'soundcloud.com' || host === 'm.soundcloud.com') {
+                return `https://w.soundcloud.com/player/?url=${encodeURIComponent(u.href)}&auto_play=true`;
+            }
             // SoundCloud embeds pass through
             if (host === 'w.soundcloud.com') return raw;
         } catch (e) { /* bad URL — ignore */ }
@@ -752,6 +761,9 @@
         try {
             const pageUrl = nextPageUrl;
             const html = await bxFetch(pageUrl);
+            // A section/thread switch while this request was in flight has
+            // replaced the source; appending would corrupt the new playlist.
+            if (nextPageUrl !== pageUrl) return;
             const doc = new DOMParser().parseFromString(html, 'text/html');
             const existing = new Set(fullPlaylist.map((t) => t.url));
             const fresh = scanDoc(doc, pageUrl).filter((t) => !existing.has(t.url));
@@ -1066,8 +1078,13 @@
         iframe.addEventListener('load', () => { ping(); setTimeout(ping, 1000); });
     }
 
+    const YT_MESSAGE_ORIGINS = new Set([
+        'https://www.youtube.com', 'https://youtube.com',
+        'https://www.youtube-nocookie.com', 'https://youtube-nocookie.com',
+        'https://m.youtube.com'
+    ]);
     window.addEventListener('message', (ev) => {
-        if (typeof ev.data !== 'string' || !ev.origin.includes('youtube')) return;
+        if (typeof ev.data !== 'string' || !YT_MESSAGE_ORIGINS.has(ev.origin)) return;
         let data;
         try { data = JSON.parse(ev.data); } catch (e) { return; }
         const state = data?.info?.playerState;
@@ -1137,18 +1154,21 @@
     async function popOut() {
         const activeIframe = document.getElementById('bx-iframe-active');
         if (!activeIframe) { toast('Play a track first, then pop it out.'); return; }
+        if (pipWindow) { pipWindow.focus(); return; }
         if (window.documentPictureInPicture) {
             try {
-                const pipWindow = await window.documentPictureInPicture.requestWindow({ width: 480, height: 290 });
+                pipWindow = await window.documentPictureInPicture.requestWindow({ width: 480, height: 290 });
                 pipWindow.document.body.style.cssText = 'margin:0;background:#000;';
                 pipWindow.document.body.appendChild(activeIframe);
                 activeIframe.style.cssText = 'width:100%;height:100%;border:none;';
                 viewport.innerHTML = '<div class="bx-viewport-msg">Playing in the pop-out window</div>';
                 pipWindow.addEventListener('pagehide', () => {
+                    pipWindow = null;
                     viewport.innerHTML = '';
                     viewport.appendChild(activeIframe);
                 });
             } catch (err) {
+                pipWindow = null;
                 console.error('BX Jukebox PiP error:', err);
                 toast('Pop-out was blocked by the browser.');
             }
@@ -1172,6 +1192,12 @@
     }
 
     function closePlayer() {
+        // A popped-out iframe lives in its own window; closing the player must
+        // stop it too, or audio keeps playing with no visible controls.
+        if (pipWindow) {
+            try { pipWindow.close(); } catch (e) { /* already gone */ }
+            pipWindow = null;
+        }
         playerRoot.style.display = 'none';
         playerRoot.classList.remove('bx-audio-mode');
         setMini(false);
